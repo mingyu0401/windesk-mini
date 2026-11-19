@@ -62,6 +62,11 @@ namespace WindeskMini11.Services
         private uint _pendingModifier;
         private bool _cancelPending;
 
+        // 假活检测：SetWindowsHookEx 返回成功、句柄非零，但登录阶段挂到错误上下文后
+        // 系统根本不回调。用"这枚钩子是否收到过任何按键"来识别，而不是只看句柄。
+        private bool _everReceivedInput;
+        private long _lastRebuildTicks = Environment.TickCount64;
+
         /// <summary>录制到一组按键（形如 "Ctrl+Alt+D" / "RAlt"）。</summary>
         public event Action<string>? Captured;
 
@@ -70,6 +75,12 @@ namespace WindeskMini11.Services
 
         /// <summary>被监听的单个修饰键被单独点击。</summary>
         public event Action? WatchedKeyTriggered;
+
+        /// <summary>
+        /// 自检发现"钩子装上了却从没收到按键"（疑似假活）时触发，
+        /// 由宿主走 Hotkey.Register 的完整重建路径，连事件订阅一起重建。
+        /// </summary>
+        public event Action? RebuildRequested;
 
         public GlobalKeyMonitor()
         {
@@ -131,12 +142,35 @@ namespace WindeskMini11.Services
             Log.Write("键盘钩子重装: " + (IsHooked ? "成功" : "失败"));
         }
 
-        /// <summary>定时自检：该有钩子却没有时补装。</summary>
+        /// <summary>
+        /// 定时自检。除了"该有钩子却没装"，还要识别**假活**：
+        /// 句柄非 0、但装好后 3 分钟一次按键都没收到（正常用热键的用户不可能这么久没输入）。
+        /// 这种情况原地 Unhook/SetHook 往往无效，交给宿主走完整重建（连事件订阅一起）。
+        /// </summary>
         public void HealthCheck()
         {
-            if (_capturing || _watchVk != 0)
+            if (_capturing || _watchVk == 0) return;
+
+            if (_hook == IntPtr.Zero)
             {
-                if (_hook == IntPtr.Zero) EnsureHook();
+                Log.Write("键盘钩子自检: 句柄丢失，补装");
+                EnsureHook();
+                _everReceivedInput = false;
+                return;
+            }
+
+            var idleMs = Environment.TickCount64 - _lastRebuildTicks;
+            if (_everReceivedInput)
+            {
+                // 收到过按键 = 钩子确实是活的，不需要重建
+                return;
+            }
+
+            if (idleMs >= 3 * 60 * 1000)
+            {
+                Log.Write("键盘钩子自检: 装好后未收到任何按键，疑似假活，请求完整重建");
+                _lastRebuildTicks = Environment.TickCount64;
+                RebuildRequested?.Invoke();
             }
         }
 
@@ -153,6 +187,8 @@ namespace WindeskMini11.Services
             }
             else
             {
+                _everReceivedInput = false;
+                _lastRebuildTicks = Environment.TickCount64;
                 Log.Write("键盘钩子已安装");
             }
         }
@@ -174,6 +210,8 @@ namespace WindeskMini11.Services
         {
             if (nCode >= 0)
             {
+                // 只要回调真的被系统调到，就说明这枚钩子是活的
+                _everReceivedInput = true;
                 try
                 {
                     HandleKey(wParam, lParam);

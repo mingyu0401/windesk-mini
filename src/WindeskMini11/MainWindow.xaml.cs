@@ -124,6 +124,36 @@ namespace WindeskMini11
             {
                 Log.Write("订阅会话通知失败: " + Marshal.GetLastWin32Error());
             }
+
+            // 开机自启（ONLOGON）到用户桌面真正就绪之间有时间差：此时装的低级键盘钩子
+            // 会"假活"（SetWindowsHookEx 成功但收不到按键）。延迟几秒、等桌面稳定后再
+            // 走一次完整重建，覆盖用户开机后立刻按热键的场景。
+            _bootRebuildTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(6) };
+            _bootRebuildTimer.Tick += (_, _) =>
+            {
+                _bootRebuildTimer.Stop();
+                Log.Write("启动延迟重建热键（规避登录阶段竞态）");
+                ReapplyHotkey();
+            };
+            _bootRebuildTimer.Start();
+
+            // 自检发现钩子假活时，回到主线程走完整重建
+            AppCore.Keys.RebuildRequested -= OnKeyHookRebuildRequested;
+            AppCore.Keys.RebuildRequested += OnKeyHookRebuildRequested;
+        }
+
+        private DispatcherTimer? _bootRebuildTimer;
+
+        private void OnKeyHookRebuildRequested()
+        {
+            if (!Dispatcher.CheckAccess())
+            {
+                Dispatcher.BeginInvoke(new Action(OnKeyHookRebuildRequested));
+                return;
+            }
+
+            Log.Write("自检触发：完整重建热键");
+            ReapplyHotkey();
         }
 
         /// <summary>睡眠唤醒、解锁后重新装一次按键监听。</summary>
@@ -151,20 +181,36 @@ namespace WindeskMini11
             return IntPtr.Zero;
         }
 
+        /// <summary>
+        /// 唤醒 / 解锁 / 自检后重建热键（带 1.2 秒防抖）。
+        /// 关键两点：
+        /// 1. **一律走 Hotkey.Register**，不再对单修饰键调用 ReinstallHook。
+        ///    Register 内部会先 UnregisterHotKey（取消订阅 + StopWatching + 真正卸载），
+        ///    再重新订阅 WatchedKeyTriggered 并 WatchModifierKey —— 这正是"关开开关"
+        ///    那条被验证有效的完整路径。原地 Unhook/SetHook 在挂错上下文后救不回来。
+        /// 2. 解锁瞬间桌面还在切换，立即重装仍会命中竞态；延迟一点并合并短时间内的
+        ///    多次解锁消息，等桌面稳定后再重建。
+        /// </summary>
         private void ReapplyHotkey()
         {
             if (!AppCore.Config.HotkeyEnabled) return;
 
-            if (HotkeyDefinition.TryParse(AppCore.Config.Hotkey, out _, out var vk) &&
-                HotkeyDefinition.IsModifierOnly(vk))
-            {
-                AppCore.Keys.ReinstallHook();
-            }
-            else
-            {
-                // 组合键走 RegisterHotKey，唤醒后重注册一次更稳妥
-                AppCore.Hotkey.Register(AppCore.Config.Hotkey);
-            }
+            _reapplyTimer ??= new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1200) };
+            _reapplyTimer.Stop();
+            _reapplyTimer.Tick -= OnReapplyTimerTick;
+            _reapplyTimer.Tick += OnReapplyTimerTick;
+            _reapplyTimer.Start();
+        }
+
+        private DispatcherTimer? _reapplyTimer;
+
+        private void OnReapplyTimerTick(object? sender, EventArgs e)
+        {
+            _reapplyTimer?.Stop();
+            if (!AppCore.Config.HotkeyEnabled) return;
+
+            Log.Write("重建热键监听（完整路径）");
+            AppCore.Hotkey.Register(AppCore.Config.Hotkey);
         }
 
         private void RegisterHotkeyInternal()
@@ -361,8 +407,11 @@ namespace WindeskMini11
             try
             {
                 AppCore.Hotkey.Pressed -= OnHotkeyPressed;
+                AppCore.Keys.RebuildRequested -= OnKeyHookRebuildRequested;
                 AppCore.Hotkey.Dispose();
                 _healthTimer.Stop();
+                _bootRebuildTimer?.Stop();
+                _reapplyTimer?.Stop();
 
                 if (_sessionSource != null)
                 {
