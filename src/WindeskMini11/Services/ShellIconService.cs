@@ -50,13 +50,13 @@ namespace WindeskMini11.Services
             }
         }
 
-        /// <summary>确保目标位置存在“32bpp 全透明”图标；旧格式（含 1bpp）会先备份再替换。</summary>
+        /// <summary>确保目标位置存在当前格式的透明图标；旧格式会先备份再替换。</summary>
         private static void EnsureIconFile(string target)
         {
             if (File.Exists(target))
             {
                 var existing = File.ReadAllBytes(target);
-                if (BlankIconFactory.IsBlank32Bpp(existing))
+                if (BlankIconFactory.IsCurrentFormat(existing))
                 {
                     return; // 已是可用格式
                 }
@@ -68,12 +68,12 @@ namespace WindeskMini11.Services
             File.WriteAllBytes(target, bytes);
 
             var check = File.ReadAllBytes(target);
-            if (!BlankIconFactory.IsBlank32Bpp(check))
+            if (!BlankIconFactory.IsCurrentFormat(check))
             {
                 throw new InvalidOperationException("透明图标写入校验失败: " + target);
             }
 
-            Log.Write("已写入 32bpp 透明图标: " + target + " (" + check.Length + " 字节)");
+            Log.Write("已写入透明图标: " + target + " (" + check.Length + " 字节)");
         }
 
         private static void BackupExisting(string target)
@@ -95,59 +95,112 @@ namespace WindeskMini11.Services
             }
         }
 
-        /// <summary>
-        /// 覆盖槽位使用的透明图标。箭头和盾牌都统一使用系统自带资源 shell32.dll,50。
-        /// 自定义 ICO 在部分 Windows 11 Explorer 启动路径中会被按黑底绘制，导致整块黑方块；
-        /// 系统资源不依赖自定义 ICO，也不会在开机重建图标缓存时变黑。
-        /// </summary>
-        public static string OverlayIconValue
-        {
-            get
-            {
-                var shell32 = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32", "shell32.dll");
-
-                return File.Exists(shell32) ? shell32 + ",50" : BlankIconPath;
-            }
-        }
+        /// <summary>覆盖槽位使用程序生成的透明图标；shell32.dll,50 在部分系统上会被画成黑方块。</summary>
+        public static string OverlayIconValue => BlankIconPath;
 
         public static string ShieldIconValue => OverlayIconValue;
 
-        /// <summary>启动时自愈：修正旧版本写入的不可用图标（32bpp 透明图标在叠加槽里不生效）。</summary>
+        /// <summary>旧版本写入过的坏覆盖值，启动时自愈掉，避免开机画成黑块。</summary>
+        private static readonly string[] KnownBadOverlayValues =
+        {
+            "shell32.dll,50",
+            "imageres.dll,197"
+        };
+
+        /// <summary>启动时自愈：清掉叠加槽里的旧坏值，并确保透明图标文件是当前格式。</summary>
         public static void RepairIconFileIfNeeded()
         {
             try
             {
-                var arrowRemoved = IsArrowRemoved();
-                var shieldRemoved = IsShieldRemoved();
-                if (!arrowRemoved && !shieldRemoved) return;
-
                 EnsureIconFile(BlankIconPath);
+            }
+            catch (Exception ex)
+            {
+                Log.Write("自愈透明图标文件失败: " + ex.Message);
+            }
 
-                // 箭头槽位也统一指向系统透明资源，避免自定义 ICO 在 Explorer 启动时变黑。
-                var arrowValue = ReadValue(ArrowValueName);
-                if (arrowRemoved
-                    && !string.IsNullOrWhiteSpace(arrowValue)
-                    && !arrowValue.Equals(OverlayIconValue, StringComparison.OrdinalIgnoreCase))
-                {
-                    SetOverlay(ArrowValueName, true, OverlayIconValue);
-                    Log.Write("已校正箭头槽位: " + arrowValue + " -> " + OverlayIconValue);
-                }
+            try
+            {
+                var arrowNeedsReset = NeedsOverlayReset(ArrowValueName);
+                var shieldNeedsReset = NeedsOverlayReset(ShieldValueName);
+                if (!arrowNeedsReset && !shieldNeedsReset) return;
 
-                // 旧版本把 77 指向 Blank.ico，迁移到系统自带透明图标更稳
-                var current = ReadValue(ShieldValueName);
-                if (shieldRemoved
-                    && !string.IsNullOrWhiteSpace(current)
-                    && !current.Equals(OverlayIconValue, StringComparison.OrdinalIgnoreCase))
-                {
-                    SetOverlay(ShieldValueName, true, OverlayIconValue);
-                    Log.Write("已校正盾牌槽位: " + current + " -> " + OverlayIconValue);
-                }
+                if (arrowNeedsReset) ClearOverlay(ArrowValueName);
+                if (shieldNeedsReset) ClearOverlay(ShieldValueName);
             }
             catch (Exception ex)
             {
                 Log.Write("自愈图标设置失败: " + ex.Message);
             }
+        }
+
+        /// <summary>当前覆盖值是否属于已知会画黑块 / 被 Shell 拒绝的写法。</summary>
+        private static bool NeedsOverlayReset(string valueName)
+        {
+            var value = ReadValue(valueName);
+            if (string.IsNullOrWhiteSpace(value)) return false;
+
+            foreach (var bad in KnownBadOverlayValues)
+            {
+                if (value.Contains(bad, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+
+            // 指向旧格式 Blank.ico（1bpp、Alpha 全 0、缺帧）的值也要清
+            if (value.EndsWith("Blank.ico", StringComparison.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    return !BlankIconFactory.IsCurrentFormat(File.ReadAllBytes(value));
+                }
+                catch
+                {
+                    return true; // 指向的文件不存在 / 读不了，也清掉
+                }
+            }
+
+            return false;
+        }
+
+        /// <summary>只删除两个 hive 里的覆盖值，不重建注册表覆盖。</summary>
+        private static void ClearOverlay(string valueName)
+        {
+            var changed = false;
+
+            try
+            {
+                using var key = Registry.LocalMachine.OpenSubKey(KeyPath, true);
+                if (key?.GetValue(valueName) != null)
+                {
+                    key.DeleteValue(valueName, false);
+                    changed = true;
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Write("清理 HKLM Shell Icons\\" + valueName + " 失败: " + ex.Message);
+            }
+
+            try
+            {
+                using var key = Registry.CurrentUser.OpenSubKey(PerUserKeyPath, true);
+                if (key?.GetValue(valueName) != null)
+                {
+                    key.DeleteValue(valueName, false);
+                    changed = true;
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Write("清理 HKCU Shell Icons\\" + valueName + " 失败: " + ex.Message);
+            }
+
+            if (!changed) return;
+
+            Log.Write("已清除有问题的 Shell Icons\\" + valueName + " 覆盖（恢复系统默认叠加层）");
+            AppCore.Config.RemoveShortcutArrow = IsArrowRemoved();
+            AppCore.Config.RemoveShieldOverlay = IsShieldRemoved();
+            AppCore.Save();
+            NotifyShell();
         }
 
         public static bool IsArrowRemoved()

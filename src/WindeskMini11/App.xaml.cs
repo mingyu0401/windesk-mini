@@ -556,8 +556,8 @@ namespace WindeskMini11
                 var bytes = BlankIconFactory.Build();
                 System.IO.File.WriteAllBytes(path, bytes);
 
-                var structural = BlankIconFactory.IsBlank32Bpp(bytes);
-                Log.Write("图标自检: " + path + " 共 " + bytes.Length + " 字节, 32bpp结构校验=" + structural);
+                var structural = BlankIconFactory.IsCurrentFormat(bytes);
+                Log.Write("图标自检: " + path + " 共 " + bytes.Length + " 字节, 格式校验=" + structural);
 
                 var decoder = System.Windows.Media.Imaging.BitmapDecoder.Create(
                     new Uri(path, UriKind.Absolute),
