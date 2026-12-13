@@ -3,7 +3,10 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Threading;
 
 namespace WindeskMini11.Services
 {
@@ -88,6 +91,8 @@ namespace WindeskMini11.Services
             }
 
             ShowWindow(listView, visible ? SW_SHOW : SW_HIDE);
+            StopTemporaryShow();
+            SetClickWatch(!visible);
             Log.Write("桌面图标 -> " + (visible ? "显示" : "隐藏"));
             return true;
         }
@@ -104,12 +109,200 @@ namespace WindeskMini11.Services
         {
             try
             {
+                StopTemporaryShow();
+                SetClickWatch(false);
                 if (!IconsVisible) SetIconsVisible(true);
             }
             catch (Exception ex)
             {
                 Log.Write("恢复桌面图标失败: " + ex.Message);
             }
+        }
+
+        // ===== 隐藏期间点击桌面临时显示 =====
+
+        private const int WH_MOUSE_LL = 14;
+        private const int WM_LBUTTONDOWN = 0x0201;
+        private const int WM_RBUTTONDOWN = 0x0204;
+        private const uint GA_ROOT = 2;
+
+        /// <summary>点击桌面后图标保持显示的时间，到点自动隐藏回去。</summary>
+        private static readonly TimeSpan TemporaryShowDuration = TimeSpan.FromMinutes(1);
+
+        private delegate IntPtr LowLevelMouseProc(int nCode, IntPtr wParam, IntPtr lParam);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MouseHookStruct
+        {
+            public int X;
+            public int Y;
+            public uint MouseData;
+            public uint Flags;
+            public uint Time;
+            public IntPtr ExtraInfo;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WinPoint
+        {
+            public int X;
+            public int Y;
+        }
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern IntPtr SetWindowsHookEx(int idHook, LowLevelMouseProc lpfn, IntPtr hMod, uint dwThreadId);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool UnhookWindowsHookEx(IntPtr hhk);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr GetModuleHandle(string? lpModuleName);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr WindowFromPoint(WinPoint point);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetAncestor(IntPtr hWnd, uint flags);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetClassName(IntPtr hWnd, StringBuilder sb, int maxCount);
+
+        private static LowLevelMouseProc? _mouseProc;
+        private static IntPtr _mouseHook = IntPtr.Zero;
+        private static DispatcherTimer? _temporaryTimer;
+
+        /// <summary>图标隐藏时才挂鼠标钩子，用户点桌面就把图标亮出来。</summary>
+        private static void SetClickWatch(bool watch)
+        {
+            var dispatcher = Application.Current?.Dispatcher;
+            if (dispatcher == null) return;
+
+            if (!dispatcher.CheckAccess())
+            {
+                dispatcher.BeginInvoke(new Action(() => SetClickWatch(watch)));
+                return;
+            }
+
+            if (!watch)
+            {
+                UninstallClickHook();
+                return;
+            }
+
+            if (_mouseHook != IntPtr.Zero) return;
+
+            _mouseProc ??= MouseHookCallback;
+            _mouseHook = SetWindowsHookEx(WH_MOUSE_LL, _mouseProc, GetModuleHandle(null), 0);
+            if (_mouseHook == IntPtr.Zero)
+            {
+                Log.Write("桌面点击监听安装失败: " + Marshal.GetLastWin32Error());
+            }
+            else
+            {
+                Log.Write("桌面点击监听已安装");
+            }
+        }
+
+        private static void UninstallClickHook()
+        {
+            if (_mouseHook == IntPtr.Zero) return;
+
+            UnhookWindowsHookEx(_mouseHook);
+            _mouseHook = IntPtr.Zero;
+            Log.Write("桌面点击监听已卸载");
+        }
+
+        private static IntPtr MouseHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0)
+            {
+                var message = wParam.ToInt32();
+                if (message is WM_LBUTTONDOWN or WM_RBUTTONDOWN)
+                {
+                    try
+                    {
+                        var info = Marshal.PtrToStructure<MouseHookStruct>(lParam);
+                        if (IsDesktopPoint(info.X, info.Y))
+                        {
+                            // 钩子回调要尽快返回，窗口操作丢回 UI 线程
+                            Application.Current?.Dispatcher.BeginInvoke(new Action(ShowTemporarily));
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Write("桌面点击处理失败: " + ex.Message);
+                    }
+                }
+            }
+
+            return CallNextHookEx(_mouseHook, nCode, wParam, lParam);
+        }
+
+        /// <summary>点在桌面空白处：没命中任何窗口，或命中的是桌面本身。</summary>
+        private static bool IsDesktopPoint(int x, int y)
+        {
+            var hit = WindowFromPoint(new WinPoint { X = x, Y = y });
+            if (hit == IntPtr.Zero) return true;
+
+            var root = GetAncestor(hit, GA_ROOT);
+            var sb = new StringBuilder(64);
+            GetClassName(root, sb, sb.Capacity);
+            var cls = sb.ToString();
+            return cls == "Progman" || cls == "WorkerW";
+        }
+
+        private static void ShowTemporarily()
+        {
+            try
+            {
+                var listView = FindDesktopListView();
+                if (listView == IntPtr.Zero) return;
+
+                // 已经显示着（含临时显示期间）就不再延长计时，按第一次点击算满 1 分钟
+                if (IsWindowVisible(listView)) return;
+
+                ShowWindow(listView, SW_SHOW);
+                Log.Write("点击桌面：图标临时显示 " + (int)TemporaryShowDuration.TotalMinutes + " 分钟");
+                AppCore.RaiseDesktopStateChanged();
+
+                _temporaryTimer ??= CreateTemporaryTimer();
+                _temporaryTimer.Stop();
+                _temporaryTimer.Start();
+            }
+            catch (Exception ex)
+            {
+                Log.Write("临时显示桌面图标失败: " + ex.Message);
+            }
+        }
+
+        private static DispatcherTimer CreateTemporaryTimer()
+        {
+            var timer = new DispatcherTimer { Interval = TemporaryShowDuration };
+            timer.Tick += (_, _) =>
+            {
+                timer.Stop();
+                try
+                {
+                    var listView = FindDesktopListView();
+                    if (listView != IntPtr.Zero) ShowWindow(listView, SW_HIDE);
+
+                    Log.Write("临时显示结束，桌面图标重新隐藏");
+                    AppCore.RaiseDesktopStateChanged();
+                }
+                catch (Exception ex)
+                {
+                    Log.Write("恢复隐藏桌面图标失败: " + ex.Message);
+                }
+            };
+            return timer;
+        }
+
+        private static void StopTemporaryShow()
+        {
+            _temporaryTimer?.Stop();
         }
 
         /// <summary>模拟 Win + D 显示桌面。</summary>

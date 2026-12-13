@@ -162,7 +162,7 @@
                                 </Border>
                             </StackPanel>
                             <TextBlock Style="{StaticResource Desc}"
-                                       Text="也可以直接点这里切换，效果和快捷键完全一致。" />
+                                       Text="也可以直接点这里切换，效果和快捷键完全一致。隐藏后点击桌面会临时显示 1 分钟，再自动隐藏。" />
                         </StackPanel>
 
                         <Button x:Name="ToggleIconsBtn" Grid.Column="2" Style="{StaticResource BtnSecondary}"
