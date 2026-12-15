@@ -64,3 +64,7 @@ WPF 自包含发布一般在 60 MB 以上，因为要把 `Microsoft.WindowsDeskt
 本项目的托盘用 `Shell_NotifyIcon` 直接实现，不依赖 WinForms，因此在 `WindeskMini11.csproj`
 里加了一个 target 把这批用不到的程序集从发布列表剔除，单文件从 63 MB 降到 56 MB。
 再小就只能改框架依赖方式（400 KB），代价是要装运行时。
+
+## 协议
+
+本项目以 GNU AGPL-3.0 协议开源，详见 [LICENSE](LICENSE)。
